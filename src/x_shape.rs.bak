@@ -1,0 +1,324 @@
+    let possible_x_centers = x_shape::find_centers(&resolved_points);
+
+    for center in possible_x_centers {
+        let center_x = center.x;
+        let center_y = center.y;
+        println!("Found an X-shape center at ({center_x},{center_y})");
+    }
+
+mod x_shape {
+    use std::collections::HashSet;
+    use super::Coord;
+
+    pub(super) fn find_centers(points: &HashSet<Coord>) -> Vec<Coord> {
+        let mut centers = Vec::<Coord>::new();
+        for point in points {
+            let candidate = is_center_candidate(point, points);
+            let arms_match = candidate && has_four_equal_arms(*point, points);
+
+            if arms_match {
+                centers.push(*point);
+            }
+        }
+
+        centers
+    }
+
+    fn is_center_candidate(center: &Coord, points: &HashSet<Coord>) -> bool {
+        if !points.contains(&center) {
+            return false;
+        }
+
+        let has_neighbor = |dx: i64, dy: i64| {
+            match (center.x.checked_add(dx), center.y.checked_add(dy)) {
+                (Some(x), Some(y)) => points.contains(&Coord { x, y }),
+                _ => false,
+            }
+        };
+
+        let required_diagonals = [(-1, 1), (1, 1), (1, -1), (-1, -1)];
+        let forbidden_cardinals = [(0, 1), (1, 0), (0, -1), (-1, 0)];
+
+        required_diagonals.into_iter().all(|(dx, dy)| has_neighbor(dx, dy))
+            && forbidden_cardinals
+                .into_iter()
+                .all(|(dx, dy)| !has_neighbor(dx, dy))
+    }
+
+    fn offset(point: &Coord, dx: i64, dy: i64) -> Option<Coord> {
+        Some(Coord {
+            x: point.x.checked_add(dx)?,
+            y: point.y.checked_add(dy)?,
+        })
+    }
+
+    fn has_forbidden_neighbor(
+        point: &Coord,
+        dx: i64,
+        dy: i64,
+        points: &HashSet<Coord>,
+    ) -> bool {
+        const NEIGHBORS: [(i64, i64); 8] = [
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-1, -1), (-1, 1), (1, -1), (1, 1),
+        ];
+
+        for (nx, ny) in NEIGHBORS {
+            // The point may have neighbors toward the tip or toward the center.
+            let allowed = (nx == dx && ny == dy)
+                || (nx == -dx && ny == -dy);
+
+            if !allowed {
+                if let Some(neighbor) = offset(point, nx, ny) {
+                    if points.contains(&neighbor) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
+    fn has_four_equal_arms(center: Coord, points: &HashSet<Coord>) -> bool {
+        const DIRECTIONS: [(i64, i64); 4] = [
+            (-1, 1),
+            (1, 1),
+            (1, -1),
+            (-1, -1),
+        ];
+
+        let mut expected_length: Option<usize> = None;
+
+        for (dx, dy) in DIRECTIONS {
+            let mut current = center;
+            let mut length = 0;
+
+            loop {
+                let Some(next) = offset(&current, dx, dy) else {
+                    break;
+                };
+
+                if !points.contains(&next) {
+                    break; // The previous point is the tip.
+                }
+
+                if has_forbidden_neighbor(&next, dx, dy, points) {
+                    return false;
+                }
+
+                current = next;
+                length += 1;
+            }
+
+            match expected_length {
+                None => expected_length = Some(length),
+                Some(expected) if length != expected => return false,
+                Some(_) => {}
+            }
+        }
+
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn minimal_x() -> HashSet<Coord> {
+            x_points(Coord { x: 0, y: 0 }, [1, 1, 1, 1])
+        }
+
+        fn x_points(center: Coord, lengths: [usize; 4]) -> HashSet<Coord> {
+            let directions = [
+                (-1, 1),
+                (1, 1),
+                (1, -1),
+                (-1, -1),
+            ];
+
+            let mut points = HashSet::from([center]);
+
+            for ((dx, dy), length) in directions.into_iter().zip(lengths) {
+                for step in 1..=length {
+                    let step = step as i64;
+                    points.insert(Coord {
+                        x: center.x + dx * step,
+                        y: center.y + dy * step,
+                    });
+                }
+            }
+
+            points
+        }
+
+        #[test]
+        fn finds_a_minimal_x() {
+            let points: HashSet<Coord> = minimal_x();
+
+            let centers = find_centers(&points);
+            assert!(centers.contains(&Coord { x: 0, y: 0 }));
+        }
+
+        #[test]
+        fn find_centers_returns_a_valid_x_center() {
+            let center = Coord { x: 0, y: 0 };
+            let points = x_points(center, [2, 2, 2, 2]);
+
+            let centers = find_centers(&points);
+            assert_eq!(centers.len(), 1);
+            assert!(centers.contains(&center));
+        }
+
+        #[test]
+        fn find_centers_returns_empty_when_there_is_no_x() {
+            let points = x_points(Coord { x: 0, y: 0 }, [2, 2, 2, 3]);
+
+            let centers = find_centers(&points);
+            assert_eq!(centers.len(), 0);
+        }
+
+        #[test]
+        fn find_centers_rejects_a_candidate_with_a_cardinal_neighbor() {
+            let center = Coord { x: 0, y: 0 };
+            let mut points = x_points(center, [2, 2, 2, 2]);
+            points.insert(Coord { x: 0, y: 1 });
+
+            let centers = find_centers(&points);
+            assert_eq!(centers.len(), 0);
+        }
+
+        #[test]
+        fn find_centers_returns_all_valid_centers() {
+            let first = Coord { x: 0, y: 0 };
+            let second = Coord { x: 10, y: 0 };
+
+            let mut points = x_points(first, [2, 2, 2, 2]);
+            points.extend(x_points(second, [2, 2, 2, 2]));
+
+            let centers = find_centers(&points);
+            assert_eq!(centers.len(), 2);
+            let required: Vec<Coord> = Vec::from([first, second]);
+            let contains_all = required.iter().all(|item| centers.contains(item));
+            assert!(contains_all);
+        }
+
+        #[test]
+        fn offset_moves_in_requested_direction() {
+            let point = Coord { x: 4, y: -3 };
+
+            assert_eq!(
+                offset(&point, -1, 1),
+                Some(Coord { x: 3, y: -2 })
+            );
+        }
+
+        #[test]
+        fn offset_returns_none_on_overflow() {
+            let point = Coord { x: i64::MAX, y: 0 };
+
+            assert_eq!(offset(&point, 1, 0), None);
+        }
+
+        #[test]
+        fn allowed_arm_neighbors_are_not_forbidden() {
+            // For an NW–SE arm, both NW and SE neighbors are allowed.
+            let point = Coord { x: 0, y: 0 };
+            let points: HashSet<Coord> = [
+                point,
+                Coord { x: -1, y: 1 },
+                Coord { x: 1, y: -1 },
+            ]
+            .into_iter()
+            .collect();
+
+            assert!(!has_forbidden_neighbor(&point, -1, 1, &points));
+        }
+
+        #[test]
+        fn cardinal_neighbor_is_forbidden_on_an_arm() {
+            let point = Coord { x: 0, y: 0 };
+            let points: HashSet<Coord> = [
+                point,
+                Coord { x: 0, y: 1 },
+            ]
+            .into_iter()
+            .collect();
+
+            assert!(has_forbidden_neighbor(&point, -1, 1, &points));
+        }
+
+        #[test]
+        fn accepts_four_contiguous_equal_arms() {
+            let points = x_points(Coord { x: 0, y: 0 }, [2, 2, 2, 2]);
+
+            assert!(has_four_equal_arms(Coord { x: 0, y: 0 }, &points));
+        }
+
+        #[test]
+        fn rejects_arms_of_unequal_lengths() {
+            let points = x_points(Coord { x: 0, y: 0 }, [2, 2, 2, 3]);
+
+            assert!(!has_four_equal_arms(Coord { x: 0, y: 0 }, &points));
+        }
+
+        #[test]
+        fn rejects_an_arm_point_with_a_forbidden_neighbor() {
+            let mut points = x_points(Coord { x: 0, y: 0 }, [2, 2, 2, 2]);
+
+            // This is directly north of the first NW arm point.
+            points.insert(Coord { x: -1, y: 2 });
+
+            assert!(!has_four_equal_arms(Coord { x: 0, y: 0 }, &points));
+        }
+
+        #[test]
+        fn accepts_center_with_four_diagonal_neighbors() {
+            let points = minimal_x();
+
+            assert!(is_center_candidate(&Coord { x: 0, y: 0 }, &points));
+        }
+
+        #[test]
+        fn rejects_point_not_in_input() {
+            let mut points = minimal_x();
+            points.remove(&Coord { x: 0, y: 0 });
+
+            assert!(!is_center_candidate(&Coord { x: 0, y: 0 }, &points));
+        }
+
+        #[test]
+        fn rejects_missing_diagonal_neighbor() {
+            for (dx, dy) in [(-1, 1), (1, 1), (1, -1), (-1, -1)] {
+                let mut points = minimal_x();
+                points.remove(&Coord { x: dx, y: dy });
+
+                assert!(
+                    !is_center_candidate(&Coord { x: 0, y: 0 }, &points),
+                    "should reject when diagonal neighbor ({dx},{dy}) is missing"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_any_cardinal_neighbor() {
+            for (dx, dy) in [(0, 1), (1, 0), (0, -1), (-1, 0)] {
+                let mut points = minimal_x();
+                points.insert(Coord { x: dx, y: dy });
+
+                assert!(
+                    !is_center_candidate(&Coord { x: 0, y: 0 }, &points),
+                    "should reject when cardinal neighbor ({dx},{dy}) is present"
+                );
+            }
+        }
+
+        #[test]
+        fn handles_coordinate_limits_without_overflowing() {
+            let center = Coord { x: i64::MAX, y: 0 };
+            let points = HashSet::from([center]);
+
+            assert!(!is_center_candidate(&center, &points));
+        }
+    }
+}
