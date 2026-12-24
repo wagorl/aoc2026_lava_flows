@@ -558,61 +558,54 @@ fn infer_aliases(definitions: &[(String, Definition)]) -> Aliases {
     Aliases { index, uf }
 }
 
-fn resolve_all(
+fn load_all_definitions(
     store: &mut DefinitionStore,
-) -> Result<HashMap<usize, Coord>, String> {
+) -> Result<Vec<(String, Definition)>, String> {
     let ids: Vec<String> = store.offsets.keys().cloned().collect();
-    let mut definitions = Vec::with_capacity(ids.len());
+    let mut definitions = Vec::new();
 
-    // Load all definitions.
     for id in ids {
-        let definitions_for_id = store.load_definitions(&id)?;
-
-        for definition in definitions_for_id {
+        for definition in store.load_definitions(&id)? {
             definitions.push((id.clone(), definition));
         }
     }
 
-    // Discover labels that must share a coordinate.
-    let mut aliases = infer_aliases(&definitions);
-    let mut coordinates: HashMap<usize, Coord> = HashMap::new();
+    Ok(definitions)
+}
 
-    // Seed Definition::Absolute.
-    for (id, definition) in &definitions {
+
+fn resolve_all(
+    definitions: &[(String, Definition)],
+    aliases: &mut Aliases,
+) -> Result<HashMap<usize, Coord>, String> {
+    let mut coordinates = HashMap::new();
+
+    for (id, definition) in definitions {
         if let Definition::Absolute(coord) = definition {
-            assign(id, coord.clone(), &mut aliases, &mut coordinates)?;
+            assign(id, *coord, aliases, &mut coordinates)?;
         }
     }
 
-    if let Err(report) = propagate_all(&definitions, &mut aliases, &mut coordinates) {
+    if let Err(report) = propagate_all(definitions, aliases, &mut coordinates) {
         eprintln!("{report}");
     }
 
-    let shovel_root = aliases
-        .root_of("SHOVEL")
-        .ok_or_else(|| "SHOVEL is missing from the alias table".to_string())?;
-
-    let shovel = coordinates
-        .get(&shovel_root)
-        .ok_or_else(|| "SHOVEL remains unresolved".to_string())?;
-    let shovel_x = shovel.x;
-    let shovel_y = shovel.y;
-
-    println!("SHOVEL at ({shovel_x},{shovel_y})");
-
-/*    let x_root = aliases
-        .root_of("X")
-        .ok_or_else(|| "X is missing from the alias table".to_string())?;
-
-    let x = coordinates
-        .get(&x_root)
-        .ok_or_else(|| "X remains unresolved".to_string())?;
-    let x_x = x.x;
-    let x_y = x.y;
-
-    println!("X at ({x_x},{x_y})");*/
-
     Ok(coordinates)
+}
+
+fn required_coord(
+    id: &str,
+    aliases: &mut Aliases,
+    coordinates: &HashMap<usize, Coord>,
+) -> Result<Coord, String> {
+    let root = aliases
+        .root_of(id)
+        .ok_or_else(|| format!("{id} is missing from the alias table"))?;
+
+    coordinates
+        .get(&root)
+        .copied()
+        .ok_or_else(|| format!("{id} remains unresolved"))
 }
 
 fn main() -> Result<(), String> {
@@ -628,19 +621,44 @@ fn main() -> Result<(), String> {
         loaded: HashMap::new(),
     };
 
-    let coordinates = resolve_all(&mut store)?;
+    let definitions = load_all_definitions(&mut store)?;
+    let mut aliases = infer_aliases(&definitions);
+    let coordinates = resolve_all(&definitions, &mut aliases)?;
 
-    let resolved_points: HashSet<Coord> = coordinates.values().copied().collect();
-    let distinct_x: HashSet<i64> = resolved_points.iter().map(|p| p.x).collect();
+    let shovel = required_coord("SHOVEL", &mut aliases, &coordinates)?;
+    println!("SHOVEL at ({},{})", shovel.x, shovel.y);
 
-    println!("resolved IDs: {}", coordinates.len());
+/*    let x = required_coord("X", &mut aliases, &coordinates)?;
+    println!("X at ({},{})", x.x, x.y);*/
+
+    let mut ids_by_coord: HashMap<Coord, Vec<String>> = HashMap::new();
+
+    // Split the borrows: look up IDs immutably while path-compressing the
+    // union-find mutably.
+    let (index, uf) = (&aliases.index, &mut aliases.uf);
+
+    for (id, &id_index) in index {
+        let root = uf.find(id_index);
+
+        if let Some(&coord) = coordinates.get(&root) {
+            ids_by_coord.entry(coord).or_default().push(id.clone());
+        }
+    }
+
+    let resolved_ids: usize = ids_by_coord.values().map(Vec::len).sum();
+    let resolved_points: HashSet<Coord> = ids_by_coord.keys().copied().collect();
+    let distinct_x: HashSet<i64> = resolved_points.iter().map(|point| point.x).collect();
+
+    println!("resolved IDs: {resolved_ids}");
     println!("unique positions: {}", resolved_points.len());
     println!("distinct x-values: {}", distinct_x.len());
 
-    for point in &resolved_points {
-        let point_x = point.x;
-        let point_y = point.y;
-        println!("({point_x},{point_y})");
+    let mut points: Vec<_> = ids_by_coord.into_iter().collect();
+    points.sort_by_key(|(point, _)| (point.x, point.y));
+
+    for (point, mut ids) in points {
+        ids.sort_unstable();
+        println!("ID(s) [{}] at ({},{})", ids.join(", "), point.x, point.y);
     }
 
     Ok(())
@@ -1336,7 +1354,7 @@ mod tests {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
         let path = std::env::temp_dir().join(format!(
-            "resolve_all_tests_{}_{}.txt",
+            "resolution_function_tests_{}_{}.txt",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1357,20 +1375,140 @@ mod tests {
     }
 
     #[test]
-    fn resolve_all_loads_and_resolves_definitions() {
+    fn load_all_definitions_loads_all_ids_and_repeated_definitions() {
         let (mut store, path) = store_from_text(
-            "SHOVEL is at 10,20\n\
-             A is at 1,2\n\
-             B is 3,4 from A\n",
+            "A is at 1,2\n\
+             B is 3,4 from A\n\
+             A is between B and B\n",
         );
 
-        let coordinates = resolve_all(&mut store).unwrap();
+        let loaded = load_all_definitions(&mut store).unwrap();
 
-        assert!(coordinates.values().any(|coord| *coord == Coord { x: 10, y: 20 }));
-        assert!(coordinates.values().any(|coord| *coord == Coord { x: 1, y: 2 }));
-        assert!(coordinates.values().any(|coord| *coord == Coord { x: 4, y: 6 }));
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.iter().filter(|(id, _)| id == "A").count(), 2);
+        assert_eq!(loaded.iter().filter(|(id, _)| id == "B").count(), 1);
+
+        assert!(loaded.iter().any(|(id, definition)| {
+            id == "A" && definition == &Definition::Absolute(Coord { x: 1, y: 2 })
+        }));
+        assert!(loaded.iter().any(|(id, definition)| {
+            id == "A"
+                && definition
+                    == &Definition::Midpoint {
+                        a: "B".to_owned(),
+                        b: "B".to_owned(),
+                    }
+        }));
+        assert!(loaded.iter().any(|(id, definition)| {
+            id == "B"
+                && definition
+                    == &Definition::Offset {
+                        base: "A".to_owned(),
+                        dx: 3,
+                        dy: 4,
+                    }
+        }));
 
         drop(store);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn load_all_definitions_returns_parse_errors() {
+        let (mut store, path) = store_from_text("A is invalid\n");
+
+        assert!(load_all_definitions(&mut store).is_err());
+
+        drop(store);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn resolve_all_propagates_absolute_and_offset_definitions() {
+        let defs = definitions(vec![
+            ("A", Definition::Absolute(Coord { x: 1, y: 2 })),
+            (
+                "B",
+                Definition::Offset {
+                    base: "A".to_owned(),
+                    dx: 3,
+                    dy: 4,
+                },
+            ),
+        ]);
+        let mut aliases = infer_aliases(&defs);
+
+        let coordinates = resolve_all(&defs, &mut aliases).unwrap();
+
+        assert_eq!(
+            required_coord("A", &mut aliases, &coordinates),
+            Ok(Coord { x: 1, y: 2 })
+        );
+        assert_eq!(
+            required_coord("B", &mut aliases, &coordinates),
+            Ok(Coord { x: 4, y: 6 })
+        );
+    }
+
+    #[test]
+    fn resolve_all_returns_error_for_conflicting_absolute_definitions() {
+        let defs = definitions(vec![
+            ("A", Definition::Absolute(Coord { x: 1, y: 2 })),
+            ("A", Definition::Absolute(Coord { x: 3, y: 4 })),
+        ]);
+        let mut aliases = infer_aliases(&defs);
+
+        let error = resolve_all(&defs, &mut aliases).unwrap_err();
+
+        assert!(error.contains("coordinate conflict for A"));
+    }
+
+    #[test]
+    fn required_coord_returns_coordinate_for_known_id() {
+        let defs = definitions(vec![(
+            "A",
+            Definition::Absolute(Coord { x: 7, y: -2 }),
+        )]);
+        let mut aliases = infer_aliases(&defs);
+        let coordinates = resolve_all(&defs, &mut aliases).unwrap();
+
+        assert_eq!(
+            required_coord("A", &mut aliases, &coordinates),
+            Ok(Coord { x: 7, y: -2 })
+        );
+    }
+
+    #[test]
+    fn required_coord_errors_for_unknown_id() {
+        let defs = definitions(vec![(
+            "A",
+            Definition::Absolute(Coord { x: 1, y: 2 }),
+        )]);
+        let mut aliases = infer_aliases(&defs);
+        let coordinates = resolve_all(&defs, &mut aliases).unwrap();
+
+        assert_eq!(
+            required_coord("missing", &mut aliases, &coordinates),
+            Err("missing is missing from the alias table".to_owned())
+        );
+    }
+
+    #[test]
+    fn required_coord_errors_for_unresolved_id() {
+        let defs = definitions(vec![(
+            "B",
+            Definition::Offset {
+                base: "A".to_owned(),
+                dx: 1,
+                dy: 2,
+            },
+        )]);
+        let mut aliases = infer_aliases(&defs);
+        let coordinates = resolve_all(&defs, &mut aliases).unwrap();
+
+        assert_eq!(
+            required_coord("A", &mut aliases, &coordinates),
+            Err("A remains unresolved".to_owned())
+        );
     }
 }
